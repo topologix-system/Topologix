@@ -10,8 +10,10 @@ import {
   httpError,
   makeVersion,
   makeVersionState,
+  networkError,
   versioningUnavailable,
 } from '../__tests__/versioning'
+import { snapshotArchiveFileName } from '../hooks/useSnapshots'
 import { refetchVersionState, snapshotVersionKeys } from '../hooks/useSnapshotVersions'
 import { snapshotAPI } from '../services/api'
 import { useSnapshotStore } from '../store'
@@ -840,5 +842,179 @@ describe('SnapshotHistoryPanel commit, restore, delete and cache-clear outcomes,
 
     expect(await screen.findByText(line)).toBeInTheDocument()
     expect(screen.queryByText(/v2 ?[(（]/)).not.toBeInTheDocument()
+  })
+})
+
+describe('SnapshotHistoryPanel ZIP download', () => {
+  const OBJECT_URL = 'blob:snapshot-archive'
+  const originalCreateObjectURL = URL.createObjectURL
+  const originalRevokeObjectURL = URL.revokeObjectURL
+  let downloadMock: MockInstance<typeof snapshotAPI.downloadArchive>
+  let createObjectURL: ReturnType<typeof vi.fn>
+  let revokeObjectURL: ReturnType<typeof vi.fn>
+  let savedLinks: { href: string; download: string; attached: boolean }[]
+
+  beforeEach(() => {
+    translation.locale = 'en'
+    useSnapshotStore.setState({ currentSnapshotName: null, isSnapshotActivationInProgress: false, activatingSnapshotName: null })
+    versionStateMock = vi.spyOn(snapshotAPI, 'getVersionState')
+    listMock = vi.spyOn(snapshotAPI, 'listVersions')
+    setVersions([manual, baseline])
+    downloadMock = vi.spyOn(snapshotAPI, 'downloadArchive')
+    createObjectURL = vi.fn(() => OBJECT_URL)
+    revokeObjectURL = vi.fn()
+    URL.createObjectURL = createObjectURL
+    URL.revokeObjectURL = revokeObjectURL
+    savedLinks = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      savedLinks.push({ href: this.href, download: this.download, attached: this.isConnected })
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    URL.createObjectURL = originalCreateObjectURL
+    URL.revokeObjectURL = originalRevokeObjectURL
+  })
+
+  const errorBody = (payload: unknown, type = 'application/json') =>
+    new Blob([typeof payload === 'string' ? payload : JSON.stringify(payload)], { type })
+
+  it('builds the file name from the snapshot name and the local time', () => {
+    expect(snapshotArchiveFileName('snap-a', new Date(2026, 0, 2, 3, 4, 5))).toBe('snap-a_20260102-030405.zip')
+    expect(snapshotArchiveFileName('core_dc1', new Date(2026, 10, 28, 23, 59, 9))).toBe('core_dc1_20261128-235909.zip')
+  })
+
+  it('downloads the snapshot ZIP through a temporary link and revokes its object URL', async () => {
+    setVersionState(makeVersionState({ head: manual }))
+    const archive = new Blob(['zip bytes'], { type: 'application/zip' })
+    downloadMock.mockResolvedValue(archive)
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Download ZIP' }))
+
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith(OBJECT_URL))
+    expect(downloadMock).toHaveBeenCalledWith(NAME)
+    expect(createObjectURL).toHaveBeenCalledWith(archive)
+    expect(savedLinks).toHaveLength(1)
+    expect(savedLinks[0].href).toBe(OBJECT_URL)
+    expect(savedLinks[0].download).toMatch(/^snap-a_\d{8}-\d{6}\.zip$/)
+    expect(savedLinks[0].attached).toBe(true)
+    expect(document.querySelector('a[download]')).toBeNull()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('stays available while versioning is unavailable or actions are blocked and is disabled only while pending', async () => {
+    setVersionState(versioningUnavailable('database'))
+    let finish!: (archive: Blob) => void
+    downloadMock.mockReturnValue(
+      new Promise<Blob>((resolve) => {
+        finish = resolve
+      })
+    )
+    renderPanel({ actionsBlocked: true })
+
+    expect(await screen.findByText(/^Versioning is unavailable \(/)).toBeInTheDocument()
+    const button = screen.getByRole('button', { name: 'Download ZIP' })
+    expect(button).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Clear cached results' })).toBeDisabled()
+
+    fireEvent.click(button)
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(button).toHaveAttribute('aria-busy', 'true')
+    fireEvent.click(button)
+    expect(downloadMock).toHaveBeenCalledTimes(1)
+
+    await act(async () => finish(new Blob(['zip bytes'], { type: 'application/zip' })))
+    await waitFor(() => expect(button).toBeEnabled())
+    expect(button).toHaveAttribute('aria-busy', 'false')
+    expect(savedLinks).toHaveLength(1)
+  })
+
+  it.each([
+    [
+      'an empty snapshot',
+      httpError(400, errorBody({ status: 'error', message: 'Snapshot has no files to download', code: 'snapshot_archive_empty' })),
+      'This snapshot has no files to download.',
+    ],
+    [
+      'files that kept changing',
+      httpError(
+        500,
+        errorBody({
+          status: 'error',
+          message: 'Snapshot files kept changing while the archive was built; try again',
+          code: 'snapshot_archive_changed',
+        })
+      ),
+      "The snapshot's files kept changing while the ZIP was being created. Try again.",
+    ],
+    [
+      'a denied snapshot',
+      httpError(403, errorBody({ status: 'error', message: "[Errno 13] Permission denied: '/app/snapshots/snap-a/configs'" })),
+      'This snapshot is not available anymore.',
+    ],
+    [
+      'a missing snapshot',
+      httpError(404, errorBody({ status: 'error', message: "Snapshot 'snap-a' not found", code: 'snapshot_not_found' })),
+      'This snapshot is not available anymore.',
+    ],
+    [
+      'an unexpected server error',
+      httpError(500, errorBody({ status: 'error', message: "[Errno 5] Input/output error: '/app/snapshots/snap-a'" })),
+      'The snapshot could not be downloaded.',
+    ],
+    ['a non-JSON error body', httpError(504, errorBody('<html>Gateway Time-out</html>', 'text/html')), 'The snapshot could not be downloaded.'],
+    ['a network error', networkError(), 'Network error occurred'],
+  ])('shows a localized error for %s and never the server text', async (_label, error, message) => {
+    setVersionState(makeVersionState({ head: manual }))
+    downloadMock.mockRejectedValue(error)
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Download ZIP' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    expect(screen.queryByText(/Errno|Snapshot has no files|kept changing while the archive|not found|Gateway/)).not.toBeInTheDocument()
+    expect(savedLinks).toHaveLength(0)
+    expect(createObjectURL).not.toHaveBeenCalled()
+  })
+
+  it('clears the previous download error when the download is started again', async () => {
+    setVersionState(makeVersionState({ head: manual }))
+    let finish!: (archive: Blob) => void
+    downloadMock.mockRejectedValueOnce(networkError()).mockReturnValueOnce(
+      new Promise<Blob>((resolve) => {
+        finish = resolve
+      })
+    )
+    renderPanel()
+    const button = await screen.findByRole('button', { name: 'Download ZIP' })
+
+    fireEvent.click(button)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network error occurred')
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    await act(async () => finish(new Blob(['zip bytes'], { type: 'application/zip' })))
+    await waitFor(() => expect(savedLinks).toHaveLength(1))
+  })
+
+  it.each([
+    [
+      httpError(400, errorBody({ status: 'error', message: 'Snapshot has no files to download', code: 'snapshot_archive_empty' })),
+      'このスナップショットにはダウンロードできるファイルがありません。',
+    ],
+    [httpError(504, errorBody('<html>Gateway Time-out</html>', 'text/html')), 'スナップショットをダウンロードできませんでした。'],
+  ])('labels the button and localizes the error in Japanese (%#)', async (error, message) => {
+    translation.locale = 'ja'
+    setVersionState(makeVersionState({ head: manual }))
+    downloadMock.mockRejectedValue(error)
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'ZIP でダウンロード' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    expect(screen.queryByText(/Snapshot has no files/)).not.toBeInTheDocument()
   })
 })

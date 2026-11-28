@@ -15,7 +15,7 @@ import ipaddress
 import json
 from threading import RLock
 
-from flask import Flask, jsonify, request, make_response, session
+from flask import Flask, jsonify, request, make_response, send_file, session
 from flask_cors import CORS
 from flask_compress import Compress
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -33,7 +33,7 @@ from services.batfish_service import (
 )
 from services.batfish_version_probe import BatfishVersionProbe
 from services.result_cache import CacheEntryError, ResultCache, owner_scope_for
-from services.snapshot_service import ConfigContentConflictError
+from services.snapshot_service import ConfigContentConflictError, SnapshotArchiveEmptyError
 from services.snapshot_history_service import (
     EXPECTED_HEAD_UNSET,
     CurrentNamespaceError,
@@ -4569,6 +4569,42 @@ def get_snapshot_files(name: str):
     except Exception as e:
         logger.error(f"Failed to get snapshot files: {e}")
         return error_response(str(e), 500)
+
+
+@app.route('/api/snapshots/<name>/archive', methods=['GET'])
+def download_snapshot_archive(name: str):
+    """Download the snapshot's current files as one ZIP archive below a folder named after the snapshot."""
+    try:
+        snapshot_name, archive = snapshot_service.build_snapshot_archive(name, **get_snapshot_request_context())
+    except PermissionError as e:
+        return error_response(str(e), 403)
+    except FileNotFoundError as e:
+        return error_response(str(e), 404, code="snapshot_not_found")
+    except SnapshotArchiveEmptyError as e:
+        return error_response(str(e), 400, code="snapshot_archive_empty")
+    except ValueError as e:
+        return error_response(str(e), 400)
+    except TreeMovedError:
+        return error_response(
+            "Snapshot files kept changing while the archive was built; try again",
+            500,
+            code="snapshot_archive_changed",
+        )
+    except Exception as e:
+        logger.error(f"Failed to build snapshot archive: {e}")
+        return error_response(str(e), 500)
+
+    size = os.fstat(archive.fileno()).st_size
+    timestamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+    response = send_file(
+        archive,
+        mimetype='application/zip',
+        as_attachment=True,
+        download_name=f"{snapshot_name}_{timestamp}.zip",
+        conditional=False,
+    )
+    response.content_length = size
+    return response
 
 
 @app.route('/api/snapshots/<name>/files/<filename>/content', methods=['GET'])

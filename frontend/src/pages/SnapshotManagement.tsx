@@ -1,7 +1,7 @@
 /**
  * Snapshot CRUD management page
  */
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { Link, useBlocker } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { AxiosError } from 'axios'
@@ -12,6 +12,7 @@ import {
   Trash2,
   CheckCircle,
   FolderOpen,
+  FolderUp,
   ChevronDown,
   ChevronRight,
   ArrowLeft,
@@ -50,6 +51,15 @@ import { ParseResultSummaryCard } from '../components/validation/ParseResultDeta
 import { SnapshotHistoryPanel } from '../components/SnapshotHistoryPanel'
 import type { Snapshot, SnapshotFile, SnapshotFileMutationResponse } from '../types'
 import { extractErrorMessage } from '../types/errors'
+import {
+  FOLDER_UPLOAD_DUPLICATE_LIST_LIMIT,
+  collectDroppedFolderCandidates,
+  getDroppedFolderItems,
+  getFolderPickerCandidates,
+  planFolderUpload,
+  type FolderUploadCandidate,
+} from '../utils/folderUpload'
+import { logger } from '../utils/logger'
 
 const UNGROUPED_GROUP_KEY = 'ungrouped'
 const AUTO_FORMAT_VALUE = 'auto'
@@ -117,6 +127,10 @@ const isAllowedPasteConfigFilename = (filename: string) => {
 const getErrorStatus = (error: unknown) =>
   error instanceof AxiosError ? error.response?.status : undefined
 
+const enableFolderSelection = (input: HTMLInputElement | null) => {
+  if (input) input.webkitdirectory = true
+}
+
 interface SnapshotGroup {
   key: string
   label: string
@@ -138,6 +152,7 @@ export function SnapshotManagement() {
   const [snapshotToDelete, setSnapshotToDelete] = useState<string | null>(null)
   const [folderDraft, setFolderDraft] = useState('')
   const [uploadError, setUploadError] = useState('')
+  const [folderUploadNotice, setFolderUploadNotice] = useState('')
   const [fileFormatError, setFileFormatError] = useState('')
   const [fileDeleteError, setFileDeleteError] = useState('')
   const [fileReinitializeError, setFileReinitializeError] = useState('')
@@ -166,6 +181,7 @@ export function SnapshotManagement() {
   const [pasteDiscardConfirmOpen, setPasteDiscardConfirmOpen] = useState(false)
   const fileChangeInProgressRef = useRef<string | null>(null)
   const configEditorRef = useRef<HTMLDivElement | null>(null)
+  const selectionChangeCountRef = useRef(0)
   const [collapsedFolderKeys, setCollapsedFolderKeys] = useState<Set<string>>(() => new Set())
   const [isFileListCollapsed, setIsFileListCollapsed] = useState(false)
 
@@ -233,6 +249,18 @@ export function SnapshotManagement() {
     editorOriginalContent !== null &&
     editorDraft !== editorOriginalContent
   const navigationBlocker = useBlocker(isConfigEditorDirty)
+
+  /**
+   * Every change of the selected snapshot advances the selection change count and clears the folder upload notice;
+   * leaving the page advances the count too
+   */
+  useLayoutEffect(() => {
+    selectionChangeCountRef.current += 1
+    setFolderUploadNotice('')
+    return () => {
+      selectionChangeCountRef.current += 1
+    }
+  }, [selectedSnapshot])
 
   useEffect(() => {
     if (!editingFileName || !configContentQuery.data) return
@@ -578,9 +606,71 @@ export function SnapshotManagement() {
   const handleFileUpload = useCallback(
     (files: FileList | null) => {
       if (!files) return
+      setFolderUploadNotice('')
       uploadFilesToSelectedSnapshot(Array.from(files))
     },
     [uploadFilesToSelectedSnapshot]
+  )
+
+  /**
+   * Upload the supported files of a chosen or dropped folder; nothing is sent when two of them share a name.
+   */
+  const uploadFolderCandidates = useCallback(
+    (candidates: FolderUploadCandidate[]) => {
+      const selectionChangeCount = selectionChangeCountRef.current
+      const plan = planFolderUpload(candidates)
+      setFolderUploadNotice('')
+
+      if (plan.status === 'duplicates') {
+        const listedNames = plan.duplicateNames.slice(0, FOLDER_UPLOAD_DUPLICATE_LIST_LIMIT).join(', ')
+        const unlistedCount = plan.duplicateNames.length - FOLDER_UPLOAD_DUPLICATE_LIST_LIMIT
+        setUploadError(
+          t('snapshots.folderUpload.duplicateNames', {
+            names:
+              unlistedCount > 0
+                ? t('snapshots.folderUpload.moreNames', { names: listedNames, more: unlistedCount })
+                : listedNames,
+          })
+        )
+        return
+      }
+
+      if (plan.status === 'empty') {
+        setUploadError('')
+        setFolderUploadNotice(t('snapshots.folderUpload.nothingToUpload', { skipped: plan.skippedCount }))
+        return
+      }
+
+      uploadFilesToSelectedSnapshot(plan.files, {
+        onSuccess: () => {
+          if (selectionChangeCountRef.current !== selectionChangeCount) return
+          setFolderUploadNotice(
+            plan.skippedCount > 0
+              ? t('snapshots.folderUpload.uploadedWithSkipped', { count: plan.files.length, skipped: plan.skippedCount })
+              : t('snapshots.folderUpload.uploaded', { count: plan.files.length })
+          )
+        },
+      })
+    },
+    [t, uploadFilesToSelectedSnapshot]
+  )
+
+  const uploadFolderCandidatesRef = useRef(uploadFolderCandidates)
+
+  /**
+   * The folder upload of the latest committed render, used when the read of a dropped folder finishes
+   */
+  useLayoutEffect(() => {
+    uploadFolderCandidatesRef.current = uploadFolderCandidates
+  }, [uploadFolderCandidates])
+
+  const handleFolderInputChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const selectedFiles = Array.from(e.target.files ?? [])
+      e.target.value = ''
+      uploadFolderCandidates(getFolderPickerCandidates(selectedFiles))
+    },
+    [uploadFolderCandidates]
   )
 
   /**
@@ -599,9 +689,28 @@ export function SnapshotManagement() {
     (e: React.DragEvent) => {
       e.preventDefault()
       setDragOver(false)
-      handleFileUpload(e.dataTransfer.files)
+      const droppedFolderItems = getDroppedFolderItems(e.dataTransfer)
+      if (!droppedFolderItems) {
+        handleFileUpload(e.dataTransfer.files)
+        return
+      }
+
+      const selectionChangeCount = selectionChangeCountRef.current
+      setFolderUploadNotice(t('snapshots.folderUpload.reading'))
+      void collectDroppedFolderCandidates(droppedFolderItems).then(
+        (candidates) => {
+          if (selectionChangeCountRef.current !== selectionChangeCount) return
+          uploadFolderCandidatesRef.current(candidates)
+        },
+        (error: unknown) => {
+          logger.error('[SnapshotManagement] Failed to read the dropped folder:', error)
+          if (selectionChangeCountRef.current !== selectionChangeCount) return
+          setFolderUploadNotice('')
+          setUploadError(t('snapshots.folderUpload.readFailed'))
+        }
+      )
     },
-    [handleFileUpload]
+    [handleFileUpload, t]
   )
 
   /**
@@ -1446,11 +1555,11 @@ export function SnapshotManagement() {
               </div>
 
               <div className="bg-white border border-gray-200 rounded-lg p-4 mb-6">
-                <div className="flex flex-col gap-4 md:flex-row md:items-end">
-                  <div className="flex-1">
-                    <label htmlFor="snapshot-folder-input" className="block text-sm font-medium text-gray-800 mb-1">
-                      {t('snapshots.folderLabel')}
-                    </label>
+                <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto] md:gap-x-4">
+                  <label htmlFor="snapshot-folder-input" className="block text-sm font-medium text-gray-800 mb-1 md:col-start-1">
+                    {t('snapshots.folderLabel')}
+                  </label>
+                  <div className="md:col-start-1">
                     <SnapshotFolderCombobox
                       id="snapshot-folder-input"
                       value={folderDraft}
@@ -1463,17 +1572,17 @@ export function SnapshotManagement() {
                       hasError={!!folderValidationError}
                       ariaDescribedBy={`snapshot-folder-help${folderValidationError ? ' snapshot-folder-error' : ''}`}
                     />
-                    <p id="snapshot-folder-help" className="mt-2 text-xs text-gray-600">{t('snapshots.folderHelp')}</p>
-                    {folderValidationError && (
-                      <p id="snapshot-folder-error" className="mt-2 text-sm text-red-600 font-medium" role="alert">
-                        {folderValidationError}
-                      </p>
-                    )}
                   </div>
+                  <p id="snapshot-folder-help" className="mt-2 text-xs text-gray-600 md:col-start-1">{t('snapshots.folderHelp')}</p>
+                  {folderValidationError && (
+                    <p id="snapshot-folder-error" className="mt-2 text-sm text-red-600 font-medium md:col-start-1" role="alert">
+                      {folderValidationError}
+                    </p>
+                  )}
                   <button
                     onClick={handleFolderSave}
                     disabled={updateMutation.isPending || !isFolderDirty}
-                    className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-medium"
+                    className="mt-4 md:col-start-2 md:row-start-2 md:mt-0 md:self-stretch px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-medium"
                   >
                     {updateMutation.isPending ? t('snapshots.savingFolder') : t('snapshots.saveFolder')}
                   </button>
@@ -1525,29 +1634,45 @@ export function SnapshotManagement() {
                   {t('snapshots.dropFiles')}
                 </p>
                 <p className="text-sm text-gray-700 mb-4 font-medium">{t('common.or')}</p>
-                <label className="inline-flex items-center gap-2 px-4 py-2 bg-white border border-gray-300 rounded-lg cursor-pointer hover:bg-gray-50 hover:border-gray-400 transition-colors font-medium text-gray-800 focus-within:ring-2 focus-within:ring-primary-600">
-                  <Upload className="w-4 h-4" aria-hidden="true" />
-                  {t('snapshots.chooseFiles')}
-                  <input
-                    type="file"
-                    multiple
-                    accept=".cfg,.conf,.txt,.log"
-                    className="hidden"
-                    onChange={(e) => handleFileUpload(e.target.files)}
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <label className="inline-flex items-center gap-2 px-4 py-2 bg-white border border-gray-300 rounded-lg cursor-pointer hover:bg-gray-50 hover:border-gray-400 transition-colors font-medium text-gray-800 focus-within:ring-2 focus-within:ring-primary-600">
+                    <Upload className="w-4 h-4" aria-hidden="true" />
+                    {t('snapshots.chooseFiles')}
+                    <input
+                      type="file"
+                      multiple
+                      accept=".cfg,.conf,.txt,.log"
+                      className="hidden"
+                      onChange={(e) => handleFileUpload(e.target.files)}
+                      disabled={isSelectedSnapshotFileActionBlocked}
+                      aria-label={t('snapshots.chooseFilesAria')}
+                      aria-describedby="upload-instructions"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 bg-white border border-gray-300 rounded-lg cursor-pointer hover:bg-gray-50 hover:border-gray-400 transition-colors font-medium text-gray-800 focus-within:ring-2 focus-within:ring-primary-600">
+                    <FolderUp className="w-4 h-4" aria-hidden="true" />
+                    {t('snapshots.chooseFolder')}
+                    <input
+                      ref={enableFolderSelection}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={handleFolderInputChange}
+                      disabled={isSelectedSnapshotFileActionBlocked}
+                      aria-label={t('snapshots.chooseFolderAria')}
+                      aria-describedby="upload-instructions"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => openPasteCreateDialog()}
                     disabled={isSelectedSnapshotFileActionBlocked}
-                    aria-label={t('snapshots.chooseFilesAria')}
-                    aria-describedby="upload-instructions"
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={() => openPasteCreateDialog()}
-                  disabled={isSelectedSnapshotFileActionBlocked}
-                  className="ml-0 mt-3 inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 font-medium text-blue-800 transition-colors hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-primary-600 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 sm:ml-3 sm:mt-0"
-                >
-                  <FilePlus2 className="h-4 w-4" aria-hidden="true" />
-                  {t('snapshots.pasteCreate.open')}
-                </button>
+                    className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 font-medium text-blue-800 transition-colors hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-primary-600 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+                    {t('snapshots.pasteCreate.open')}
+                  </button>
+                </div>
                 <p id="upload-instructions" className="text-xs text-gray-700 mt-3 font-medium">
                   {t('snapshots.supportedFormats')}
                 </p>
@@ -1556,6 +1681,11 @@ export function SnapshotManagement() {
                     <span className="text-sm text-blue-600">{t('snapshots.uploading')}</span>
                   </div>
                 )}
+                <div role="status" aria-live="polite">
+                  {folderUploadNotice && (
+                    <p className="mt-4 text-sm text-gray-800 font-medium">{folderUploadNotice}</p>
+                  )}
+                </div>
                 {uploadError && (
                   <p className="mt-4 text-sm text-red-600 font-medium" role="alert">
                     {uploadError}

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -391,6 +392,36 @@ def copy_files(files, destination: Path) -> Manifest:
     return Manifest.from_entries(entries)
 
 
+def _zip_date_time(timestamp: float) -> tuple:
+    """Return the local time of timestamp clamped to the 1980-2107 range that ZIP timestamps can hold."""
+    return min(max(time.localtime(timestamp)[:6], (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
+
+
+def write_archive(files, top_folder: str):
+    """Write scanned files into a ZIP temporary file below top_folder (file-only work for run_blocking).
+
+    Return the file positioned at its start; closing it removes it.
+    """
+    archive = tempfile.TemporaryFile()
+    try:
+        with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zip_file:
+            for relative_path, absolute_path, _ in files:
+                fd = open_regular_file(absolute_path, relative_path)
+                with os.fdopen(fd, 'rb') as source:
+                    file_stat = os.fstat(source.fileno())
+                    info = zipfile.ZipInfo(f"{top_folder}/{relative_path}", _zip_date_time(file_stat.st_mtime))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = (file_stat.st_mode & 0xFFFF) << 16
+                    info.file_size = file_stat.st_size
+                    with zip_file.open(info, 'w') as target:
+                        shutil.copyfileobj(source, target, HASH_CHUNK_SIZE)
+        archive.seek(0)
+    except BaseException:
+        archive.close()
+        raise
+    return archive
+
+
 class SnapshotStateService:
     """Change detection and identity for snapshot directories"""
 
@@ -739,6 +770,32 @@ class SnapshotStateService:
                 return run_blocking(hash_files, scan.files)
             except TreeMovedError:
                 continue
+        raise TreeMovedError(Path(snapshot_dir).name)
+
+    def build_archive(self, snapshot_dir: Path | str, top_folder: str):
+        """Write the consumable file set into a ZIP temporary file below top_folder; return None when it is empty.
+
+        An archive whose files changed while it was written (stat fingerprint before and after) is discarded and
+        written again.
+        """
+        for _ in range(MAX_EVALUATION_ROUNDS):
+            scan = self.scan_tree_or_none(snapshot_dir)
+            if scan is None:
+                continue
+            if not scan.files:
+                return None
+            try:
+                archive = run_blocking(write_archive, scan.files, top_folder)
+            except TreeMovedError:
+                continue
+            try:
+                rescan = self.scan_tree_or_none(snapshot_dir)
+                if rescan is not None and rescan.fingerprint == scan.fingerprint:
+                    return archive
+            except BaseException:
+                archive.close()
+                raise
+            archive.close()
         raise TreeMovedError(Path(snapshot_dir).name)
 
     def _settle_window_open(self, scan: TreeScan, snapshot_name: str) -> bool:

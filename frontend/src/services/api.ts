@@ -773,9 +773,18 @@ export const snapshotAPI = {
     return response.data.data
   },
 
+  async downloadArchive(name: string) {
+    // No client time limit for the whole transfer; nginx's proxy_read_timeout still ends a stalled one
+    const response = await apiClient.get<Blob>(`/snapshots/${name}/archive`, {
+      responseType: 'blob',
+      timeout: 0,
+    })
+    return response.data
+  },
+
   async uploadFile(name: string, file: File) {
     const formData = new FormData()
-    formData.append('file', file)
+    formData.append('file', file, file.name)
 
     const response = await apiClient.post<APIResponse<SnapshotFileMutationResponse>>(
       `/snapshots/${name}/files`,

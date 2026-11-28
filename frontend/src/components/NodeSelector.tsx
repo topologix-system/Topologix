@@ -1,8 +1,11 @@
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Router } from 'lucide-react'
 import { useNodes } from '../hooks'
 import { useSnapshotStore, useUIStore } from '../store'
 import { logger } from '../utils/logger'
+
+const nodeNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
 /**
  * Node selector dropdown component
@@ -15,7 +18,13 @@ export function NodeSelector() {
   const currentSnapshotName = useSnapshotStore((state) => state.currentSnapshotName)
   const hasActiveSnapshot = Boolean(currentSnapshotName)
   const { data: nodes, isLoading, isError } = useNodes(hasActiveSnapshot)
-  const selectableNodes = hasActiveSnapshot ? nodes : []
+  const selectableNodes = useMemo(
+    () =>
+      hasActiveSnapshot && nodes
+        ? [...nodes].sort((left, right) => nodeNameCollator.compare(left.node, right.node))
+        : [],
+    [hasActiveSnapshot, nodes]
+  )
 
   /**
    * Handle node selection change from dropdown

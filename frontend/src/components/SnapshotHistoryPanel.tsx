@@ -2,7 +2,7 @@ import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
 import { Dialog, DialogPanel, DialogTitle } from '@headlessui/react'
-import { AlertTriangle, Eraser, GitCommit, History, Loader2, RotateCcw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Download, Eraser, GitCommit, History, Loader2, RotateCcw, Trash2 } from 'lucide-react'
 
 import {
   WORKING_TREE,
@@ -22,7 +22,7 @@ import {
   useSnapshotVersions,
   useVersionDiff,
 } from '../hooks/useSnapshotVersions'
-import { useActivateSnapshot } from '../hooks/useSnapshots'
+import { useActivateSnapshot, useDownloadSnapshotArchive } from '../hooks/useSnapshots'
 import { useSnapshotStore } from '../store'
 import type { SnapshotVersion, SnapshotVersionState, VersionDeleteMode } from '../types'
 import {
@@ -268,6 +268,7 @@ export function SnapshotHistoryPanel({
   const deleteMutation = useDeleteVersions()
   const clearMutation = useClearResultCache()
   const activateMutation = useActivateSnapshot()
+  const downloadMutation = useDownloadSnapshotArchive()
 
   const [panelError, setPanelError] = useState('')
   const [panelNotice, setPanelNotice] = useState('')
@@ -619,6 +620,23 @@ export function SnapshotHistoryPanel({
     })
   }
 
+  const downloadArchive = () => {
+    setPanelError('')
+    setPanelNotice('')
+    downloadMutation.mutate(snapshotName, {
+      onError: (error) => {
+        const code = getVersionErrorCode(error)
+        setPanelError(
+          code === 'snapshot_archive_empty'
+            ? t('snapshots.history.download.empty')
+            : code === 'snapshot_archive_changed'
+              ? t('snapshots.history.download.changed')
+              : errorText(error, 'snapshots.history.download.failed')
+        )
+      },
+    })
+  }
+
   const headWhileUncommittedText = (remainingAfterHead: SnapshotVersion | undefined, noneRemains: boolean) =>
     noneRemains
       ? t('snapshots.history.delete.headWhileUncommittedNone')
@@ -692,6 +710,21 @@ export function SnapshotHistoryPanel({
           >
             <Eraser className="h-4 w-4" aria-hidden="true" />
             {t('snapshots.history.clearCache.open')}
+          </button>
+          <button
+            type="button"
+            onClick={downloadArchive}
+            disabled={downloadMutation.isPending}
+            aria-busy={downloadMutation.isPending}
+            title={t('snapshots.history.download.title')}
+            className={secondaryButton}
+          >
+            {downloadMutation.isPending ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-4 w-4" aria-hidden="true" />
+            )}
+            {t('snapshots.history.download.open')}
           </button>
           {missingObjects ? (
             <button

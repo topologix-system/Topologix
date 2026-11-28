@@ -185,6 +185,8 @@ frontend/src/__tests__/*
 !frontend/src/__tests__/translateJa.ts
 # Imported by useSnapshotVersions.test.tsx, SnapshotHistoryPanel.test.tsx and the other versioning tests.
 !frontend/src/__tests__/versioning.ts
+# Imported by folderUpload.test.ts, api.upload.test.ts and SnapshotManagement.upload.test.tsx.
+!frontend/src/__tests__/folderEntries.ts
 
 # ===== Docker =====
 # 不完全なDocker Compose設定（batfishサービス欠如）

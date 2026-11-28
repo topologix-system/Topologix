@@ -99,6 +99,10 @@ class ConfigContentConflictError(Exception):
     """Raised when a config content update uses a stale content hash."""
 
 
+class SnapshotArchiveEmptyError(ValueError):
+    """Raised when a snapshot holds no consumable file to put in a ZIP archive."""
+
+
 def _artifact_definition(
     artifact_type: str,
     label: str,
@@ -1537,6 +1541,30 @@ class SnapshotService:
         files.sort(key=lambda x: x['name'])
 
         return files
+
+    def build_snapshot_archive(
+        self,
+        name: str,
+        requester_user_id: Any = None,
+        auth_enabled: bool = False,
+    ) -> tuple[str, Any]:
+        """Write the snapshot's consumable files into a ZIP temporary file below a folder named after the snapshot.
+
+        Return the snapshot name and the file positioned at its start; closing the file removes it.
+        """
+        safe_name = self._validate_snapshot_name(name)
+        snapshot_path, _ = self._authorize_snapshot(
+            safe_name,
+            requester_user_id=requester_user_id,
+            auth_enabled=auth_enabled,
+        )
+        if self._state_service is None:
+            raise RuntimeError("Snapshot file scanning is not available")
+
+        archive = self._state_service.build_archive(snapshot_path, safe_name)
+        if archive is None:
+            raise SnapshotArchiveEmptyError("Snapshot has no files to download")
+        return safe_name, archive
 
     def get_config_file_content(
         self,

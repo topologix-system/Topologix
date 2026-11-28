@@ -3,6 +3,7 @@
  * Handles snapshot listing, creation, deletion, activation, and file management
  */
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { snapshotAPI, snapshotMigrationAPI } from '../services/api'
 import { validationKeys } from './useValidation'
 import { getClientGeneration, refetchVersionState, settleIfStaleActivation } from './useSnapshotVersions'
@@ -375,6 +376,70 @@ export function useDeleteSnapshotArtifact() {
 export function useValidateSnapshotArtifacts() {
   return useMutation({
     mutationFn: (name: string) => snapshotAPI.validateArtifacts(name),
+  })
+}
+
+/**
+ * File name of a downloaded snapshot ZIP: `<snapshot>_<local yyyymmdd-HHMMSS>.zip`
+ */
+export function snapshotArchiveFileName(name: string, date: Date = new Date()) {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  const day = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+  const time = `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+  return `${name}_${day}-${time}.zip`
+}
+
+function readBlobText(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })
+}
+
+/**
+ * JSON object of a blob error body, null when the body is not one
+ */
+async function readBlobJsonObject(blob: Blob): Promise<object | null> {
+  try {
+    const payload: unknown = JSON.parse(await readBlobText(blob))
+    return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : null
+  } catch {
+    return null
+  }
+}
+
+function saveBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = fileName
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+/**
+ * Download every current file of a snapshot as one ZIP and save it in the browser; a JSON error body replaces the
+ * blob in the rejected error's response so that the error helpers read it as for any other route
+ */
+export function useDownloadSnapshotArchive() {
+  return useMutation({
+    mutationFn: async (name: string) => {
+      let archive: Blob
+      try {
+        archive = await snapshotAPI.downloadArchive(name)
+      } catch (error) {
+        if (isAxiosError(error) && error.response && error.response.data instanceof Blob) {
+          const body = await readBlobJsonObject(error.response.data)
+          if (body) error.response.data = body
+        }
+        throw error
+      }
+      saveBlob(archive, snapshotArchiveFileName(name))
+    },
   })
 }
 
