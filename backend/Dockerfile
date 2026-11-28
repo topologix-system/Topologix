@@ -5,8 +5,10 @@ WORKDIR /app
 # Unbuffered stdout/stderr for container logs
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies (libmagic for python-magic, gosu for privilege dropping)
+# Install the security updates of the base image's packages and the system dependencies
+# (libmagic for python-magic, gosu for privilege dropping)
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends libmagic1 gosu && \
     rm -rf /var/lib/apt/lists/*
 

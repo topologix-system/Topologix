@@ -26,8 +26,8 @@ RUN npm run build
 
 # Stage 2: Serve with nginx
 FROM nginx:1.30.7-alpine
-# Pull the Alpine security fix for libxslt not yet in the nginx image
-RUN apk upgrade --no-cache libxslt
+# Pull the Alpine package updates not yet in the nginx image (nginx itself stays at the version of the base image)
+RUN apk upgrade --no-cache
 
 COPY --from=builder /app/dist /usr/share/nginx/html
 
